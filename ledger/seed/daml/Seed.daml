@@ -1,0 +1,92 @@
+-- | Seed a live Canton node with the AegisFlow demo book so all three role
+-- dashboards render fully populated — the on-ledger equivalent of the frontend
+-- mock (`frontend/src/data/mockLedger.ts`). Run against the running sandbox:
+--
+--   dpm script --dar .daml/dist/aegisflow-seed-1.0.0.dar \
+--     --script-name Seed:seed \
+--     --ledger-host localhost --ledger-port 6865 \
+--     --output-file ../parties.json
+--
+-- The node is unauthenticated in dev, so no access token is needed. The
+-- returned `SeedResult` is written to parties.json (role/name -> partyId),
+-- which the BFF reads to scope reads/writes per role.
+module Seed where
+
+import Daml.Script
+import DA.Time (days, addRelTime)
+
+import AegisFlow.Token
+import AegisFlow.Invoice
+import AegisFlow.Factoring
+
+-- | Every party id the BFF needs, serialized to parties.json.
+data SeedResult = SeedResult
+  with
+    registry, meridian, volta, aero, hansa, blackpine, kestrel, aurora, regulator : Party
+  deriving (Eq, Show)
+
+-- ---- helpers (inlined; we cannot import the test package) ------------------
+
+mintCeth : Party -> Party -> Decimal -> Script ()
+mintCeth registry owner amount = do
+  offer <- submit registry $ createCmd CethMintOffer with registry; owner; amount
+  _ <- submit owner $ exerciseCmd offer CethMintOffer_Accept
+  pure ()
+
+verify : Party -> Party -> Text -> Text -> Decimal -> Time -> Script (ContractId VerifiedInvoice)
+verify issuer verifier invoiceId debtorRef faceAmount dueDate = do
+  prop <- submit issuer $ createCmd InvoiceProposal with
+    issuer; verifier; invoiceId; debtorRef; faceAmount; dueDate
+  submit verifier $ exerciseCmd prop InvoiceProposal_Accept
+
+offer : Party -> Party -> [Party] -> ContractId VerifiedInvoice -> Text -> Decimal -> Decimal -> Time -> Script ()
+offer issuer registry funders invoiceCid dealId faceAmount askAmount expiresAt = do
+  _ <- submit issuer $ createCmd FactoringProposal with
+    issuer; registry; funders; invoiceCid; dealId; faceAmount; askAmount; expiresAt
+  pure ()
+
+-- ---- the seed --------------------------------------------------------------
+
+seed : Script SeedResult
+seed = do
+  now <- getTime
+  let alloc n = allocatePartyByHint (PartyIdHint n)
+  registry  <- alloc "AegisRegistry"
+  meridian  <- alloc "Meridian"
+  volta     <- alloc "Volta"
+  aero      <- alloc "Continental"
+  hansa     <- alloc "Hansa"
+  blackpine <- alloc "Blackpine"
+  kestrel   <- alloc "Kestrel"
+  aurora    <- alloc "Aurora"
+  regulator <- alloc "Regulator"
+
+  -- token-standard allocation factory (funding needs this, disclosed to funders)
+  _ <- submit registry $ createCmd CethRules with admin = registry
+
+  -- cETH faucet: fund the funders so live DvP has holdings to allocate
+  mintCeth registry blackpine 250000.0
+  mintCeth registry kestrel   180000.0
+  mintCeth registry aurora    120000.0
+
+  -- OPEN offer, fundable live: INV-2041 (Meridian/Continental) → Blackpine+Aurora
+  vi2041 <- verify meridian aero "INV-2041" "PO-CA-88213" 50000.0 (addRelTime now (days 90))
+  offer meridian registry [blackpine, aurora] vi2041 "DEAL-2041" 50000.0 48000.0 (addRelTime now (days 2))
+
+  -- PRIVATE offer (selective disclosure): INV-2035 → Kestrel only (Blackpine must NOT see it)
+  vi2035 <- verify meridian hansa "INV-2035" "PO-HR-40021" 42500.0 (addRelTime now (days 45))
+  offer meridian registry [kestrel] vi2035 "DEAL-2035" 42500.0 40120.0 (addRelTime now (days 4))
+
+  -- DRAFT (supplier state): INV-2044 proposed but not yet verified
+  _ <- submit meridian $ createCmd InvoiceProposal with
+    issuer = meridian; verifier = aero; invoiceId = "INV-2044"
+    debtorRef = "PO-CA-88240"; faceAmount = 76000.0; dueDate = addRelTime now (days 120)
+
+  -- FUNDED history (auditor custody view): title already reassigned to a funder
+  vi2038 <- verify meridian aero "INV-2038" "PO-CA-88190" 128000.0 (addRelTime now (days 61))
+  _ <- submit meridian $ exerciseCmd vi2038 VerifiedInvoice_Reassign with newOwner = blackpine
+  vi2029 <- verify meridian hansa "INV-2029" "PO-HR-39980" 61000.0 (addRelTime now (days 30))
+  _ <- submit meridian $ exerciseCmd vi2029 VerifiedInvoice_Reassign with newOwner = kestrel
+
+  pure SeedResult with
+    registry; meridian; volta; aero; hansa; blackpine; kestrel; aurora; regulator

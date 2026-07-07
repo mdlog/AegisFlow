@@ -39,3 +39,6 @@ secrets/
 .idea/
 .vscode/
 *.swp
+
+# --- AegisFlow live-ledger runtime artifacts ---
+ledger/parties.json
