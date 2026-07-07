@@ -1,0 +1,40 @@
+# --- Node / frontend ---
+node_modules/
+dist/
+*.local
+.vite/
+npm-debug.log*
+yarn-error.log*
+
+# --- Daml / build artifacts ---
+.daml/
+*.dar
+.dpm/
+
+# --- Gradle / JVM (backend) ---
+.gradle/
+build/
+*.class
+bin/
+
+# --- Nix / direnv ---
+.direnv/
+result
+result-*
+
+# --- Docker / runtime state ---
+**/volumes/
+**/.env.local
+*.log
+
+# --- Secrets (never commit) ---
+.env
+*.pem
+*.key
+secrets/
+
+# --- OS / editor ---
+.DS_Store
+.idea/
+.vscode/
+*.swp
