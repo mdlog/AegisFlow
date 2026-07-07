@@ -1,0 +1,69 @@
+-- | End-to-end happy path for the AegisFlow factoring lifecycle, culminating in
+-- atomic Delivery-versus-Payment settlement of a verified invoice against cETH.
+module AegisFlow.Tests.Flow where
+
+import Daml.Script
+import DA.Assert ((===))
+import DA.Time (addRelTime, hours)
+
+import Splice.Api.Token.AllocationInstructionV1 (AllocationFactory)
+
+import AegisFlow.Token (CethRules)
+import AegisFlow.Invoice
+import AegisFlow.Factoring
+import AegisFlow.Settlement
+import AegisFlow.Tests.Fixtures
+
+-- | The pilot demo scenario: a $50,000 invoice is created, approved, offered
+-- privately, funded with cETH, and settled atomically.
+testFactoringHappyPath : Script ()
+testFactoringHappyPath = script do
+  Parties{..} <- setupParties
+  rulesCid <- setupCethRules registry
+
+  -- Funder is funded with 50,000 cETH.
+  funderCeth <- mintCeth registry funder 50000.0
+  funderStart <- cethBalance funder
+  funderStart === 50000.0
+
+  -- Supplier issues a $50,000 invoice; buyer verifies (co-signs) it.
+  now <- getTime
+  let dueDate = now `addRelTime` hours (24 * 90)
+  invoiceCid <- verifyInvoice issuer verifier "INV-001" 50000.0 dueDate
+
+  -- Supplier offers it privately to `funder` (not `funder2`) at a 48,000 cETH price.
+  let expiresAt = now `addRelTime` hours 24
+  proposalCid <- submit issuer $ createCmd FactoringProposal with
+    issuer; registry; funders = [funder]
+    invoiceCid; dealId = "DEAL-001"
+    faceAmount = 50000.0; askAmount = 48000.0; expiresAt
+
+  -- Funder accepts: their cETH is allocated (locked) and an escrow is created.
+  -- The registry's factory is disclosed to the funder (as a real wallet/backend
+  -- would), so the funder can exercise the allocation choice on it.
+  Some rulesDisclosure <- queryDisclosure registry rulesCid
+  escrowCid <- submitWithDisclosures funder [rulesDisclosure] $
+    exerciseCmd proposalCid FactoringProposal_Accept with
+      funder
+      cethRulesCid = toInterfaceContractId @AllocationFactory rulesCid
+      inputHoldingCids = [toInterfaceContractId funderCeth]
+
+  -- Operator executes the atomic DvP settlement. The invoice is disclosed to
+  -- the operator transiently so it can reassign title (need-to-know privacy).
+  Some invoiceDisclosure <- queryDisclosure issuer invoiceCid
+  (_, newInvoiceCid) <- submitWithDisclosures registry [invoiceDisclosure] $
+    exerciseCmd escrowCid EscrowSettlement_Settle
+
+  -- Assert the atomic swap happened, all-or-nothing:
+  -- 1. Funder now holds title to the invoice.
+  Some inv <- queryContractId funder newInvoiceCid
+  inv.owner === funder
+  inv.issuer === issuer
+  -- 2. Issuer received 48,000 cETH.
+  issuerBal <- cethBalance issuer
+  issuerBal === 48000.0
+  -- 3. Funder keeps the 2,000 cETH change.
+  funderBal <- cethBalance funder
+  funderBal === 2000.0
+
+  pure ()

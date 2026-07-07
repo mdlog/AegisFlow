@@ -1,0 +1,59 @@
+-- | Atomic Delivery-versus-Payment (DvP) settlement — the heart of AegisFlow.
+--
+-- In a SINGLE Daml transaction, `EscrowSettlement_Settle`:
+--   1. executes the funder's cETH allocation → cETH moves funder → issuer, and
+--   2. reassigns the verified invoice → title moves issuer → funder.
+-- Either both legs commit or neither does. This is the "real state change with
+-- cETH" the settlement demonstrates: the platform operator (registry) executes
+-- a swap that both counterparties pre-authorized (the funder by allocating
+-- cETH, the issuer by signing the factoring offer).
+module AegisFlow.Settlement where
+
+import Splice.Api.Token.HoldingV1 (Holding)
+import Splice.Api.Token.AllocationV1 qualified as V1
+
+import AegisFlow.Invoice
+import AegisFlow.TokenUtil (emptyExtraArgs, assertWithinDeadline)
+
+-- | Escrow that binds the two legs of the factoring trade. Created when a
+-- funder accepts a `FactoringProposal` (see `AegisFlow.Factoring`), holding a
+-- reference to the funder's locked cETH allocation and the invoice to deliver.
+template EscrowSettlement
+  with
+    registry : Party
+      -- ^ the settlement executor / platform operator (also the cETH admin)
+    issuer : Party
+      -- ^ receives cETH, delivers the invoice
+    funder : Party
+      -- ^ delivers cETH, receives the invoice
+    invoiceCid : ContractId VerifiedInvoice
+    cethAllocationCid : ContractId V1.Allocation
+    askAmount : Decimal
+      -- ^ the discounted cETH price the funder pays the issuer
+    settleBefore : Time
+  where
+    signatory issuer, funder
+    observer registry
+
+    -- | Execute the atomic swap. Driven by the operator; authority for both
+    -- legs is present because issuer and funder are signatories of this escrow
+    -- and the operator is the choice controller.
+    choice EscrowSettlement_Settle : (ContractId Holding, ContractId VerifiedInvoice)
+      controller registry
+      do assertWithinDeadline "EscrowSettlement.settleBefore" settleBefore
+         -- Leg 1 (payment): execute the cETH allocation, funder -> issuer.
+         res <- exercise cethAllocationCid V1.Allocation_ExecuteTransfer with
+           extraArgs = emptyExtraArgs
+         issuerHoldingCid <- case res.receiverHoldingCids of
+           [h] -> pure h
+           _ -> fail "expected exactly one receiver holding from the cETH allocation"
+         -- Leg 2 (delivery): reassign invoice title, issuer -> funder.
+         newInvoiceCid <- exercise invoiceCid VerifiedInvoice_Reassign with
+           newOwner = funder
+         pure (issuerHoldingCid, newInvoiceCid)
+
+    -- | Abort the settlement before it happens (e.g. proposal expired). The
+    -- funder can reclaim their allocated cETH separately via `Allocation_Withdraw`.
+    choice EscrowSettlement_Cancel : ()
+      controller registry
+      do pure ()

@@ -1,0 +1,61 @@
+-- | Small, self-contained helpers for implementing the Canton Token Standard
+-- (CIP-0056) locally, inlined so we do not have to depend on the v2-heavy
+-- `splice-token-standard-utils` package. Semantics mirror the reference
+-- `Splice.TokenStandard.Utils` helpers used by `TestTokenV1`.
+module AegisFlow.TokenUtil where
+
+import Splice.Api.Token.MetadataV1 (ExtraArgs(..), emptyMetadata, emptyChoiceContext)
+import Splice.Api.Token.HoldingV1 (HoldingView(..), Lock(..))
+import Splice.Api.Token.AllocationV1 (AllocationSpecification)
+
+-- | An `ExtraArgs` carrying no off-ledger context and empty metadata. Our
+-- local token implementation ignores the off-ledger choice context, so this is
+-- all callers need to thread through the standard choices.
+emptyExtraArgs : ExtraArgs
+emptyExtraArgs = ExtraArgs with context = emptyChoiceContext; meta = emptyMetadata
+
+-- | Assert with a message. Alias for `assertMsg` to read like the reference.
+require : Text -> Bool -> Update ()
+require = assertMsg
+
+-- | Assert that an actual value matches an expected one, with a descriptive error.
+requireMatchExpected : (Show a, Eq a) => (Text, a) -> a -> Update ()
+requireMatchExpected (label, actual) expected =
+  assertMsg
+    (label <> ": expected " <> show expected <> ", got " <> show actual)
+    (actual == expected)
+
+-- | Assert that a timestamp is in the past (deadline already reached). Used for
+-- `requestedAt`-style fields that MUST be in the past when a choice is exercised.
+assertDeadlineExceeded : Text -> Time -> Update ()
+assertDeadlineExceeded label t = do
+  now <- getTime
+  assertMsg (label <> " must be in the past") (t <= now)
+
+-- | Assert that a timestamp is still in the future (deadline not yet passed).
+-- Used for `executeBefore`/`settleBefore`-style fields.
+assertWithinDeadline : Text -> Time -> Update ()
+assertWithinDeadline label t = do
+  now <- getTime
+  assertMsg (label <> " deadline has passed") (now < t)
+
+-- | Validate an allocation specification: positive amount and a coherent window.
+isValidAllocationSpecificationV1 : AllocationSpecification -> Bool
+isValidAllocationSpecificationV1 spec =
+  spec.transferLeg.amount > 0.0 &&
+  spec.settlement.allocateBefore <= spec.settlement.settleBefore
+
+-- | The `HoldingView` used when an allocation itself doubles as the locked
+-- holding for the allocated amount (the reference "shortcut" pattern).
+allocationHoldingView : AllocationSpecification -> HoldingView
+allocationHoldingView spec =
+  HoldingView with
+    owner = spec.transferLeg.sender
+    amount = spec.transferLeg.amount
+    instrumentId = spec.transferLeg.instrumentId
+    lock = Some Lock with
+      holders = [spec.transferLeg.sender, spec.transferLeg.instrumentId.admin]
+      expiresAt = Some spec.settlement.settleBefore
+      expiresAfter = None
+      context = Some ("allocation for settlement " <> spec.settlement.settlementRef.id)
+    meta = emptyMetadata

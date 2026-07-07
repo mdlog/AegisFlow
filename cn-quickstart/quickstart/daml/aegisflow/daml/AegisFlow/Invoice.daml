@@ -1,0 +1,60 @@
+-- | Invoice tokenization: an issuer (supplier) proposes a real-world invoice
+-- and a verifier (buyer/debtor) co-signs it, producing a two-party
+-- `VerifiedInvoice` whose signed status makes it eligible for factoring.
+--
+-- The propose/accept pattern is the idiomatic Daml way to require multiple
+-- parties' authority for a single contract: the two-signatory `VerifiedInvoice`
+-- can only be created inside `InvoiceProposal_Accept`, where the verifier's
+-- authority joins the issuer's.
+module AegisFlow.Invoice where
+
+-- | An issuer's draft invoice, awaiting the verifier's approval.
+template InvoiceProposal
+  with
+    issuer : Party
+    verifier : Party
+    invoiceId : Text
+    debtorRef : Text
+    faceAmount : Decimal
+    dueDate : Time
+  where
+    signatory issuer
+    observer verifier
+    ensure faceAmount > 0.0
+
+    -- | The verifier approves, minting the on-ledger `VerifiedInvoice`.
+    choice InvoiceProposal_Accept : ContractId VerifiedInvoice
+      controller verifier
+      do create VerifiedInvoice with
+           issuer; verifier; invoiceId; debtorRef; faceAmount; dueDate
+           owner = issuer
+
+    -- | The verifier rejects the draft.
+    choice InvoiceProposal_Reject : ()
+      controller verifier
+      do pure ()
+
+-- | A verified, tokenized invoice. Signed by both issuer and verifier; the
+-- `owner` field tracks who currently holds title (starts as the issuer, moves
+-- to the funder on settlement).
+template VerifiedInvoice
+  with
+    issuer : Party
+    verifier : Party
+    owner : Party
+    invoiceId : Text
+    debtorRef : Text
+    faceAmount : Decimal
+    dueDate : Time
+  where
+    signatory issuer, verifier
+    observer owner
+
+    -- | Reassign title to a new owner (used atomically inside settlement).
+    -- Controlled by the current owner; the issuer+verifier authority needed to
+    -- re-create the invoice is available because they are its signatories.
+    choice VerifiedInvoice_Reassign : ContractId VerifiedInvoice
+      with
+        newOwner : Party
+      controller owner
+      do create this with owner = newOwner

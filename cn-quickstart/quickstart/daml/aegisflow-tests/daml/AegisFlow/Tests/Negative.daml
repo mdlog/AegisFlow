@@ -1,0 +1,88 @@
+-- | Negative and edge-case tests: the invariants that protect AegisFlow —
+-- selective disclosure, offer expiry, sufficient funding, and operator-only
+-- settlement.
+module AegisFlow.Tests.Negative where
+
+import Daml.Script
+import DA.Time (addRelTime, hours, RelTime)
+
+import Splice.Api.Token.AllocationInstructionV1 (AllocationFactory)
+
+import AegisFlow.Token
+import AegisFlow.Invoice
+import AegisFlow.Factoring
+import AegisFlow.Settlement
+import AegisFlow.Tests.Fixtures
+
+-- | Common setup up to (but not including) accepting a factoring proposal.
+data Scenario = Scenario
+  with
+    parties : Parties
+    rulesCid : ContractId CethRules
+    funderCeth : ContractId Ceth
+    invoiceCid : ContractId VerifiedInvoice
+    proposalCid : ContractId FactoringProposal
+    expiresAt : Time
+
+mkScenario : Decimal -> Decimal -> RelTime -> Script Scenario
+mkScenario mintAmount askAmount expiryOffset = do
+  parties@Parties{..} <- setupParties
+  rulesCid <- setupCethRules registry
+  funderCeth <- mintCeth registry funder mintAmount
+  now <- getTime
+  invoiceCid <- verifyInvoice issuer verifier "INV-N" 50000.0 (now `addRelTime` hours (24 * 90))
+  let expiresAt = now `addRelTime` expiryOffset
+  proposalCid <- submit issuer $ createCmd FactoringProposal with
+    issuer; registry; funders = [funder]
+    invoiceCid; dealId = "DEAL-N"
+    faceAmount = 50000.0; askAmount; expiresAt
+  pure Scenario with parties; rulesCid; funderCeth; invoiceCid; proposalCid; expiresAt
+
+-- | An uninvited funder cannot even see the private offer (selective disclosure).
+testUninvitedFunderCannotSee : Script ()
+testUninvitedFunderCannotSee = script do
+  Scenario{parties = Parties{..}, proposalCid} <- mkScenario 50000.0 48000.0 (hours 24)
+  visibleToFunder2 <- query @FactoringProposal funder2
+  assertMsg "uninvited funder2 must not see the proposal" (null visibleToFunder2)
+  -- and even with a crafted attempt it must fail
+  submitMustFail funder2 $ exerciseCmd proposalCid FactoringProposal_Withdraw
+  pure ()
+
+-- | Accepting after the offer has expired is rejected.
+testExpiredProposalRejected : Script ()
+testExpiredProposalRejected = script do
+  Scenario{parties = Parties{..}, rulesCid, funderCeth, proposalCid} <- mkScenario 50000.0 48000.0 (hours 1)
+  passTime (hours 2)  -- move past expiry
+  Some rulesDisclosure <- queryDisclosure registry rulesCid
+  submitWithDisclosuresMustFail funder [rulesDisclosure] $
+    exerciseCmd proposalCid FactoringProposal_Accept with
+      funder
+      cethRulesCid = toInterfaceContractId @AllocationFactory rulesCid
+      inputHoldingCids = [toInterfaceContractId funderCeth]
+  pure ()
+
+-- | A funder without enough cETH to cover the ask cannot fund the invoice.
+testUnderfundedRejected : Script ()
+testUnderfundedRejected = script do
+  Scenario{parties = Parties{..}, rulesCid, funderCeth, proposalCid} <- mkScenario 1000.0 48000.0 (hours 24)
+  Some rulesDisclosure <- queryDisclosure registry rulesCid
+  submitWithDisclosuresMustFail funder [rulesDisclosure] $
+    exerciseCmd proposalCid FactoringProposal_Accept with
+      funder
+      cethRulesCid = toInterfaceContractId @AllocationFactory rulesCid
+      inputHoldingCids = [toInterfaceContractId funderCeth]
+  pure ()
+
+-- | Only the operator (registry) may execute settlement — not the funder.
+testNonOperatorCannotSettle : Script ()
+testNonOperatorCannotSettle = script do
+  Scenario{parties = Parties{..}, rulesCid, funderCeth, proposalCid} <- mkScenario 50000.0 48000.0 (hours 24)
+  Some rulesDisclosure <- queryDisclosure registry rulesCid
+  escrowCid <- submitWithDisclosures funder [rulesDisclosure] $
+    exerciseCmd proposalCid FactoringProposal_Accept with
+      funder
+      cethRulesCid = toInterfaceContractId @AllocationFactory rulesCid
+      inputHoldingCids = [toInterfaceContractId funderCeth]
+  -- the funder is a signatory of the escrow but not its controller
+  submitMustFail funder $ exerciseCmd escrowCid EscrowSettlement_Settle
+  pure ()

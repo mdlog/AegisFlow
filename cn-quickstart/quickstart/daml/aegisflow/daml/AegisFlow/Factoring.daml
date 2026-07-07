@@ -1,0 +1,91 @@
+-- | Factoring offers with privacy-preserving selective disclosure.
+--
+-- An issuer offers a verified invoice for early financing to a *chosen subset*
+-- of funders at a discount. Only those funders are `observer`s, so the offer —
+-- including the commercially sensitive discount — is visible only to them, not
+-- to the public or to competitors. This is the sub-transaction, need-to-know
+-- privacy that makes Canton suitable for institutional RWA workflows.
+--
+-- When an invited funder accepts, their cETH is locked into a token-standard
+-- `Allocation` and an `EscrowSettlement` is created, ready for atomic DvP.
+module AegisFlow.Factoring where
+
+import Splice.Api.Token.MetadataV1 (emptyMetadata)
+import Splice.Api.Token.HoldingV1 (Holding)
+import Splice.Api.Token.AllocationV1 (AllocationSpecification(..), SettlementInfo(..), TransferLeg(..), Reference(..))
+import Splice.Api.Token.AllocationInstructionV1 (AllocationFactory, AllocationFactory_Allocate(..), AllocationInstructionResult_Output(..))
+
+import AegisFlow.Token (cethInstrumentId)
+import AegisFlow.Invoice (VerifiedInvoice)
+import AegisFlow.Settlement (EscrowSettlement(..))
+import AegisFlow.TokenUtil (emptyExtraArgs)
+
+-- | A private financing offer for a verified invoice.
+template FactoringProposal
+  with
+    issuer : Party
+    registry : Party
+      -- ^ cETH registry / settlement executor (platform operator)
+    funders : [Party]
+      -- ^ the chosen subset of funders allowed to see and accept this offer
+    invoiceCid : ContractId VerifiedInvoice
+    dealId : Text
+    faceAmount : Decimal
+    askAmount : Decimal
+      -- ^ the discounted price in cETH the funder pays now (< faceAmount)
+    expiresAt : Time
+  where
+    signatory issuer
+    observer funders
+    ensure askAmount > 0.0 && askAmount <= faceAmount && not (null funders)
+
+    -- | An invited funder funds the invoice: their cETH is allocated (locked)
+    -- and an escrow is created for atomic settlement.
+    choice FactoringProposal_Accept : ContractId EscrowSettlement
+      with
+        funder : Party
+        cethRulesCid : ContractId AllocationFactory
+        inputHoldingCids : [ContractId Holding]
+      controller funder
+      do assertMsg "funder must be invited" (funder `elem` funders)
+         now <- getTime
+         assertMsg "proposal has expired" (now < expiresAt)
+
+         let spec = AllocationSpecification with
+               settlement = SettlementInfo with
+                 executor = registry
+                 settlementRef = Reference with id = dealId; cid = None
+                 requestedAt = now
+                 allocateBefore = expiresAt
+                 settleBefore = expiresAt
+                 meta = emptyMetadata
+               transferLegId = "cETH-payment"
+               transferLeg = TransferLeg with
+                 sender = funder
+                 receiver = issuer
+                 amount = askAmount
+                 instrumentId = cethInstrumentId registry
+                 meta = emptyMetadata
+
+         result <- exercise cethRulesCid AllocationFactory_Allocate with
+           expectedAdmin = registry
+           allocation = spec
+           requestedAt = now
+           inputHoldingCids
+           extraArgs = emptyExtraArgs
+
+         allocationCid <- case result.output of
+           AllocationInstructionResult_Completed {allocationCid} -> pure allocationCid
+           _ -> fail "cETH allocation did not complete"
+
+         create EscrowSettlement with
+           registry; issuer; funder
+           invoiceCid
+           cethAllocationCid = allocationCid
+           askAmount
+           settleBefore = expiresAt
+
+    -- | The issuer withdraws the offer before anyone funds it.
+    choice FactoringProposal_Withdraw : ()
+      controller issuer
+      do pure ()

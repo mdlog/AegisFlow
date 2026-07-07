@@ -1,0 +1,179 @@
+-- | AegisFlow's local cETH-like settlement token, implementing the Canton
+-- Token Standard (CIP-0056) v1 interfaces: `Holding`, `Allocation`, and
+-- `AllocationFactory`. Adapted from the reference `TestTokenV1`, trimmed to the
+-- subset AegisFlow needs for atomic Delivery-versus-Payment (DvP) settlement:
+-- holdings, a mint faucet, and allocation-based transfers.
+--
+-- The instrument id is fixed to "cETH" with the registry party as admin, so the
+-- token co-signs (and thus authorizes) every movement of value — exactly the
+-- institutional, need-to-know model AegisFlow relies on.
+module AegisFlow.Token where
+
+import DA.Optional (optionalToList, isNone)
+
+import Splice.Api.Token.MetadataV1
+import Splice.Api.Token.HoldingV1 qualified as V1
+import Splice.Api.Token.AllocationV1 qualified as V1
+import Splice.Api.Token.AllocationInstructionV1 qualified as V1
+
+import AegisFlow.TokenUtil
+
+-- | The instrument id string for the cETH-like token.
+cethInstrumentId : Party -> V1.InstrumentId
+cethInstrumentId registry = V1.InstrumentId with admin = registry, id = "cETH"
+
+-- | A cETH holding: one active contract per unit of ownership (UTXO-style),
+-- implementing the token-standard `Holding` interface.
+template Ceth
+  with
+    holding : V1.HoldingView
+      -- ^ Stores the holding data using the interface view type.
+  where
+    signatory holding.owner, holding.instrumentId.admin
+
+    ensure
+      holding.amount > 0.0 &&      -- positive amounts only
+      isNone holding.lock          -- unlocked holdings only
+
+    interface instance V1.Holding for Ceth where
+      view = holding
+
+-- | A mint offer from the registry to an owner. Minting requires both the
+-- registry (admin) and the owner to authorize (both are signatories of a
+-- `Ceth`), so we use a clean propose/accept: the registry offers, the owner
+-- accepts. This is AegisFlow's local stand-in for cETH's bridge mint.
+template CethMintOffer
+  with
+    registry : Party
+    owner : Party
+    amount : Decimal
+  where
+    signatory registry
+    observer owner
+    ensure amount > 0.0
+
+    choice CethMintOffer_Accept : ContractId Ceth
+      controller owner
+      do create Ceth with
+           holding = V1.HoldingView with
+             owner
+             instrumentId = cethInstrumentId registry
+             amount
+             lock = None
+             meta = emptyMetadata
+
+    choice CethMintOffer_Reject : ()
+      controller owner
+      do pure ()
+
+-- | An allocation of cETH to a specific leg of a settlement. It locks the
+-- allocated amount and doubles as the locked holding (the reference shortcut).
+-- The registry co-signs so the eventual execution can create the receiver's
+-- holding. Implements both `Holding` and `Allocation`.
+template CethAllocation
+  with
+    allocation : V1.AllocationSpecification
+  where
+    signatory allocation.transferLeg.sender, allocation.transferLeg.instrumentId.admin
+    observer allocation.settlement.executor
+    ensure isValidAllocationSpecificationV1 allocation
+
+    interface instance V1.Holding for CethAllocation where
+      view = allocationHoldingView allocation
+
+    interface instance V1.Allocation for CethAllocation where
+      view = V1.AllocationView with
+        allocation
+        holdingCids = []
+        meta = emptyMetadata
+
+      allocation_withdrawImpl _self _arg = do
+        tokenCid <- create Ceth with
+          holding = (allocationHoldingView allocation) with lock = None
+        pure V1.Allocation_WithdrawResult with
+          senderHoldingCids = [toInterfaceContractId tokenCid]
+          meta = emptyMetadata
+
+      allocation_cancelImpl _self _arg = do
+        tokenCid <- create Ceth with
+          holding = (allocationHoldingView allocation) with lock = None
+        pure V1.Allocation_CancelResult with
+          senderHoldingCids = [toInterfaceContractId tokenCid]
+          meta = emptyMetadata
+
+      allocation_executeTransferImpl _self _arg = do
+        assertWithinDeadline "Allocation.settlement.settleBefore" allocation.settlement.settleBefore
+        tokenCid <- create Ceth with
+          holding = (allocationHoldingView allocation) with
+            owner = allocation.transferLeg.receiver
+            lock = None
+        pure V1.Allocation_ExecuteTransferResult with
+          senderHoldingCids = []
+          receiverHoldingCids = [toInterfaceContractId tokenCid]
+          meta = emptyMetadata
+
+-- | The registry's rules contract: provides the token-standard factory choices.
+-- Signed by the registry (admin). AegisFlow needs the allocation factory to
+-- fund DvP settlements.
+template CethRules
+  with
+    admin : Party
+  where
+    signatory admin
+
+    interface instance V1.AllocationFactory for CethRules where
+      view = V1.AllocationFactoryView with
+        admin
+        meta = emptyMetadata
+
+      allocationFactory_publicFetchImpl _self _arg =
+        pure V1.AllocationFactoryView with admin; meta = emptyMetadata
+
+      allocationFactory_allocateImpl _self arg = do
+        requireMatchExpected ("expectedAdmin", arg.expectedAdmin) admin
+        let V1.AllocationFactory_Allocate {allocation, requestedAt, inputHoldingCids} = arg
+        let settlement = allocation.settlement
+        let transferLeg = allocation.transferLeg
+
+        -- validate the requested allocation
+        assertDeadlineExceeded "Allocation.settlement.requestedAt" settlement.requestedAt
+        assertWithinDeadline "Allocation.settlement.allocateBefore" settlement.allocateBefore
+        require "allocateBefore <= settleBefore" (settlement.allocateBefore <= settlement.settleBefore)
+        require "Transfer amount must be positive" (transferLeg.amount > 0.0)
+        require "Instrument-admin must match the factory" (transferLeg.instrumentId.admin == admin)
+        assertDeadlineExceeded "requestedAt" requestedAt
+        require "At least one input holding must be provided" (not (null inputHoldingCids))
+
+        -- consume the sender's holdings for the required amount, returning change
+        optSenderChangeCid <- consumeHoldingAmount transferLeg.sender inputHoldingCids transferLeg.amount transferLeg.instrumentId
+        allocationCid <- toInterfaceContractId <$> create CethAllocation with allocation
+
+        pure V1.AllocationInstructionResult with
+          senderChangeCids = optionalToList (toInterfaceContractId <$> optSenderChangeCid)
+          output = V1.AllocationInstructionResult_Completed with allocationCid
+          meta = emptyMetadata
+
+-- | Consume `amount` worth of `sender`'s holdings from `inputCids`, archiving
+-- them and returning an optional "change" holding for any remainder.
+consumeHoldingAmount : Party -> [ContractId V1.Holding] -> Decimal -> V1.InstrumentId -> Update (Optional (ContractId V1.Holding))
+consumeHoldingAmount sender inputCids amount instrumentId = do
+  inputAmounts <- forA inputCids $ \cid -> do
+    holding <- fetch cid
+    let holdingView = view holding
+    requireMatchExpected ("holding owner", holdingView.owner) sender
+    requireMatchExpected ("holding.instrumentId", holdingView.instrumentId) instrumentId
+    requireMatchExpected ("holding.lock", holdingView.lock) None
+    archive cid
+    pure holdingView.amount
+  let totalAmount = sum inputAmounts
+  require "input holdings must cover the transfer amount" (totalAmount >= amount)
+  let remainder = totalAmount - amount
+  if remainder == 0.0
+    then pure None
+    else (Some . toInterfaceContractId) <$> create Ceth with
+      holding = V1.HoldingView with
+        owner = sender
+        amount = remainder
+        instrumentId
+        lock = None
+        meta = emptyMetadata

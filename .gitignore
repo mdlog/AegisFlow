@@ -7,8 +7,9 @@ npm-debug.log*
 yarn-error.log*
 
 # --- Daml / build artifacts ---
+# .daml/ holds build outputs (incl. .daml/dist/*.dar). Vendored dependency DARs
+# under daml/dars/ and external-test-dars/ are NOT ignored (they are needed deps).
 .daml/
-*.dar
 .dpm/
 
 # --- Gradle / JVM (backend) ---
