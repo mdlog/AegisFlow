@@ -84,9 +84,19 @@ COUNT="$(curl -sf -X POST "http://localhost:$JSON_PORT/v2/state/active-contracts
 
 [ "${COUNT:-0}" -ge 10 ] || { echo "✗ expected >=10 active contracts, got ${COUNT:-0}"; exit 3; }
 
-echo
-echo "✅ live Canton node up (gRPC :$LEDGER_PORT, JSON API v2 :$JSON_PORT), DAR uploaded,"
-echo "   book seeded ($COUNT active contracts, 9 parties in ledger/parties.json)."
+echo "✅ node up (gRPC :$LEDGER_PORT, JSON API v2 :$JSON_PORT), DAR uploaded, $COUNT contracts seeded, 9 parties."
+
 if [ "$KEEP" -eq 1 ]; then
-  echo "   node left running (pid $(cat "$PID_FILE")). Stop it with: kill \$(cat $PID_FILE)"
+  echo "   node left running (pid $(cat "$PID_FILE")) — demo deals intact for the BFF/frontend."
+  echo "   stop it with:  kill \$(cat $PID_FILE)"
+  exit 0
 fi
+
+# Full verification (the E2E destroys demo state, so it runs only in CI mode).
+[ -d "$REPO/server/node_modules" ] || ( cd "$REPO/server" && npm install >/dev/null 2>&1 )
+echo "▸ BFF unit + integration tests (parties, JSON Ledger API v2 client)…"
+( cd "$REPO/server" && npm test --silent )
+echo "▸ atomic-DvP E2E proof (real ledger)…"
+( cd "$REPO/server" && npm run e2e --silent )
+echo
+echo "✅ AegisFlow live-ledger verification PASSED — real Canton node, seed, JSON API v2 client, and atomic DvP."
