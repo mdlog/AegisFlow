@@ -15,6 +15,7 @@ data Parties = Parties
     verifier : Party   -- ^ buyer/debtor who verifies (co-signs) the invoice
     funder   : Party   -- ^ funder who buys the invoice with cETH
     funder2  : Party   -- ^ a second funder, used to test selective disclosure
+    regulator : Party  -- ^ trade-finance observer of verified invoices (need-to-know custody oversight)
   deriving (Eq, Show)
 
 -- | Allocate all parties with stable display names.
@@ -25,7 +26,8 @@ setupParties = do
   verifier <- allocatePartyByHint (PartyIdHint "Buyer")
   funder   <- allocatePartyByHint (PartyIdHint "Funder")
   funder2  <- allocatePartyByHint (PartyIdHint "Funder2")
-  pure Parties with registry; issuer; verifier; funder; funder2
+  regulator <- allocatePartyByHint (PartyIdHint "Regulator")
+  pure Parties with registry; issuer; verifier; funder; funder2; regulator
 
 -- | Create the registry's cETH rules (the token-standard allocation factory),
 -- returning the template contract id. Callers convert to the `AllocationFactory`
@@ -40,10 +42,10 @@ mintCeth registry owner amount = do
   submit owner $ exerciseCmd offerCid CethMintOffer_Accept
 
 -- | Issuer proposes an invoice; verifier accepts. Returns the `VerifiedInvoice`.
-verifyInvoice : Party -> Party -> Text -> Decimal -> Time -> Script (ContractId VerifiedInvoice)
-verifyInvoice issuer verifier invoiceId faceAmount dueDate = do
+verifyInvoice : Party -> Party -> Party -> Text -> Decimal -> Time -> Script (ContractId VerifiedInvoice)
+verifyInvoice issuer verifier regulator invoiceId faceAmount dueDate = do
   propCid <- submit issuer $ createCmd InvoiceProposal with
-    issuer; verifier; invoiceId; faceAmount; dueDate
+    issuer; verifier; regulator; invoiceId; faceAmount; dueDate
     debtorRef = "PO-" <> invoiceId
   submit verifier $ exerciseCmd propCid InvoiceProposal_Accept
 

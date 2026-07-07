@@ -29,7 +29,7 @@ testFactoringHappyPath = script do
   -- Supplier issues a $50,000 invoice; buyer verifies (co-signs) it.
   now <- getTime
   let dueDate = now `addRelTime` hours (24 * 90)
-  invoiceCid <- verifyInvoice issuer verifier "INV-001" 50000.0 dueDate
+  invoiceCid <- verifyInvoice issuer verifier regulator "INV-001" 50000.0 dueDate
 
   -- Supplier offers it privately to `funder` (not `funder2`) at a 48,000 cETH price.
   let expiresAt = now `addRelTime` hours 24

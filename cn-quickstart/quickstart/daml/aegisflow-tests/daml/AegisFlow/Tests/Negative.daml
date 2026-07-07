@@ -30,7 +30,7 @@ mkScenario mintAmount askAmount expiryOffset = do
   rulesCid <- setupCethRules registry
   funderCeth <- mintCeth registry funder mintAmount
   now <- getTime
-  invoiceCid <- verifyInvoice issuer verifier "INV-N" 50000.0 (now `addRelTime` hours (24 * 90))
+  invoiceCid <- verifyInvoice issuer verifier regulator "INV-N" 50000.0 (now `addRelTime` hours (24 * 90))
   let expiresAt = now `addRelTime` expiryOffset
   proposalCid <- submit issuer $ createCmd FactoringProposal with
     issuer; registry; funders = [funder]

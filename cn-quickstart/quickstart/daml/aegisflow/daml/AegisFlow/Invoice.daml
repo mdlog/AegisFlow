@@ -13,6 +13,10 @@ template InvoiceProposal
   with
     issuer : Party
     verifier : Party
+    regulator : Party
+      -- ^ trade-finance observer; sees the invoice only once verified (below),
+      -- never the draft — carried here so it can be stamped onto the
+      -- `VerifiedInvoice` on acceptance.
     invoiceId : Text
     debtorRef : Text
     faceAmount : Decimal
@@ -26,7 +30,7 @@ template InvoiceProposal
     choice InvoiceProposal_Accept : ContractId VerifiedInvoice
       controller verifier
       do create VerifiedInvoice with
-           issuer; verifier; invoiceId; debtorRef; faceAmount; dueDate
+           issuer; verifier; regulator; invoiceId; debtorRef; faceAmount; dueDate
            owner = issuer
 
     -- | The verifier rejects the draft.
@@ -36,23 +40,27 @@ template InvoiceProposal
 
 -- | A verified, tokenized invoice. Signed by both issuer and verifier; the
 -- `owner` field tracks who currently holds title (starts as the issuer, moves
--- to the funder on settlement).
+-- to the funder on settlement). A `regulator` observes for need-to-know
+-- custody oversight — it sees title/ownership on-ledger but is not party to the
+-- commercial factoring terms (those live on `FactoringProposal`, unobserved).
 template VerifiedInvoice
   with
     issuer : Party
     verifier : Party
     owner : Party
+    regulator : Party
     invoiceId : Text
     debtorRef : Text
     faceAmount : Decimal
     dueDate : Time
   where
     signatory issuer, verifier
-    observer owner
+    observer owner, regulator
 
     -- | Reassign title to a new owner (used atomically inside settlement).
     -- Controlled by the current owner; the issuer+verifier authority needed to
-    -- re-create the invoice is available because they are its signatories.
+    -- re-create the invoice is available because they are its signatories. The
+    -- `regulator` observer is preserved across reassignment.
     choice VerifiedInvoice_Reassign : ContractId VerifiedInvoice
       with
         newOwner : Party

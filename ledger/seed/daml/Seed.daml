@@ -33,10 +33,10 @@ mintCeth registry owner amount = do
   _ <- submit owner $ exerciseCmd offer CethMintOffer_Accept
   pure ()
 
-verify : Party -> Party -> Text -> Text -> Decimal -> Time -> Script (ContractId VerifiedInvoice)
-verify issuer verifier invoiceId debtorRef faceAmount dueDate = do
+verify : Party -> Party -> Party -> Text -> Text -> Decimal -> Time -> Script (ContractId VerifiedInvoice)
+verify issuer verifier regulator invoiceId debtorRef faceAmount dueDate = do
   prop <- submit issuer $ createCmd InvoiceProposal with
-    issuer; verifier; invoiceId; debtorRef; faceAmount; dueDate
+    issuer; verifier; regulator; invoiceId; debtorRef; faceAmount; dueDate
   submit verifier $ exerciseCmd prop InvoiceProposal_Accept
 
 offer : Party -> Party -> [Party] -> ContractId VerifiedInvoice -> Text -> Decimal -> Decimal -> Time -> Script ()
@@ -70,22 +70,22 @@ seed = do
   mintCeth registry aurora    120000.0
 
   -- OPEN offer, fundable live: INV-2041 (Meridian/Continental) → Blackpine+Aurora
-  vi2041 <- verify meridian aero "INV-2041" "PO-CA-88213" 50000.0 (addRelTime now (days 90))
+  vi2041 <- verify meridian aero regulator "INV-2041" "PO-CA-88213" 50000.0 (addRelTime now (days 90))
   offer meridian registry [blackpine, aurora] vi2041 "DEAL-2041" 50000.0 48000.0 (addRelTime now (days 2))
 
   -- PRIVATE offer (selective disclosure): INV-2035 → Kestrel only (Blackpine must NOT see it)
-  vi2035 <- verify meridian hansa "INV-2035" "PO-HR-40021" 42500.0 (addRelTime now (days 45))
+  vi2035 <- verify meridian hansa regulator "INV-2035" "PO-HR-40021" 42500.0 (addRelTime now (days 45))
   offer meridian registry [kestrel] vi2035 "DEAL-2035" 42500.0 40120.0 (addRelTime now (days 4))
 
   -- DRAFT (supplier state): INV-2044 proposed but not yet verified
   _ <- submit meridian $ createCmd InvoiceProposal with
-    issuer = meridian; verifier = aero; invoiceId = "INV-2044"
+    issuer = meridian; verifier = aero; regulator; invoiceId = "INV-2044"
     debtorRef = "PO-CA-88240"; faceAmount = 76000.0; dueDate = addRelTime now (days 120)
 
   -- FUNDED history (auditor custody view): title already reassigned to a funder
-  vi2038 <- verify meridian aero "INV-2038" "PO-CA-88190" 128000.0 (addRelTime now (days 61))
+  vi2038 <- verify meridian aero regulator "INV-2038" "PO-CA-88190" 128000.0 (addRelTime now (days 61))
   _ <- submit meridian $ exerciseCmd vi2038 VerifiedInvoice_Reassign with newOwner = blackpine
-  vi2029 <- verify meridian hansa "INV-2029" "PO-HR-39980" 61000.0 (addRelTime now (days 30))
+  vi2029 <- verify meridian hansa regulator "INV-2029" "PO-HR-39980" 61000.0 (addRelTime now (days 30))
   _ <- submit meridian $ exerciseCmd vi2029 VerifiedInvoice_Reassign with newOwner = kestrel
 
   pure SeedResult with
